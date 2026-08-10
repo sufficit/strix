@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 import os
 import time
@@ -59,6 +60,50 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+_MODEL_NULL_LIKE = frozenset({"null", "none"})
+
+
+def _normalize_model_nulls(value: Any) -> Any:
+    """Convert stringified nulls emitted by weaker tool-calling models.
+
+    OpenAI-compatible gateways occasionally serialize omitted optional arguments
+    as the literal strings ``"null"`` or ``"none"``. The Agents SDK validates
+    function arguments before invoking the tool, so tool-local normalization is
+    too late for non-string fields such as ``tags``. Normalize recursively at
+    the model boundary while leaving empty strings and other user values intact.
+    """
+    if isinstance(value, dict):
+        return {key: _normalize_model_nulls(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalize_model_nulls(item) for item in value]
+    if isinstance(value, str) and value.strip().lower() in _MODEL_NULL_LIKE:
+        return None
+    return value
+
+
+def _normalize_tool_arguments(item: Any) -> Any:
+    """Normalize stringified nulls in a function-call response item."""
+    if getattr(item, "type", None) != "function_call":
+        return item
+    arguments = getattr(item, "arguments", None)
+    if not isinstance(arguments, str):
+        return item
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, json.JSONDecodeError):
+        return item
+    normalized = _normalize_model_nulls(parsed)
+    if normalized == parsed:
+        return item
+    logger.debug("normalized stringified nulls in %s tool arguments", getattr(item, "name", "unknown"))
+    return item.model_copy(
+        update={"arguments": json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))}
+    )
+
+
+def _normalize_tool_items(items: list[Any]) -> list[Any]:
+    return [_normalize_tool_arguments(item) for item in items]
 
 
 def request_timeout_extra_args(timeout_s: float | None) -> dict[str, float] | None:
@@ -318,7 +363,8 @@ class _TurnGuardModel(Model):
             prompt=prompt,
         )
         limiter = self._limiter()
-        response.output = limiter.filter_items(rewriter.rewrite_items(list(response.output)))
+        normalized = _normalize_tool_items(list(response.output))
+        response.output = limiter.filter_items(rewriter.rewrite_items(normalized))
         self._log_dropped(limiter)
         return response
 
@@ -390,7 +436,8 @@ def _guard_event(
     event: TResponseStreamEvent, rewriter: TurnCallIdRewriter, limiter: TurnToolCallLimiter
 ) -> TResponseStreamEvent | None:
     if isinstance(event, ResponseOutputItemAddedEvent | ResponseOutputItemDoneEvent):
-        rewritten = rewriter.rewrite_item(event.item)
+        normalized = _normalize_tool_arguments(event.item)
+        rewritten = rewriter.rewrite_item(normalized)
         if not limiter.allow(rewritten):
             return None
         if rewritten is not event.item:
@@ -398,7 +445,8 @@ def _guard_event(
         return event
     if isinstance(event, ResponseCompletedEvent):
         original = list(event.response.output)
-        output = limiter.filter_items(rewriter.rewrite_items(original))
+        normalized = _normalize_tool_items(original)
+        output = limiter.filter_items(rewriter.rewrite_items(normalized))
         if output != original:
             return event.model_copy(
                 update={"response": event.response.model_copy(update={"output": output})}

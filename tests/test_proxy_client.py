@@ -207,3 +207,20 @@ def test_ctx_client_returns_client_when_present() -> None:
 def test_ctx_client_returns_none_without_client() -> None:
     assert tools._ctx_client(cast("Any", _Ctx({}))) is None
     assert tools._ctx_client(cast("Any", _Ctx(None))) is None
+
+
+@pytest.mark.parametrize("value", ["null", "NULL", "none", "", "  null  "])
+def test_optional_id_normalizes_model_emitted_null(value: str) -> None:
+    assert tools._optional_id(value) is None
+    assert caido_api._optional_id(value) is None
+
+
+def test_optional_id_preserves_real_cursor_and_scope_ids() -> None:
+    cursor = "eyJpZCI6IjEiLCJvcmRlcl92YWx1ZSI6eyJ0IjoiaW50ZWdlciJ9fQ=="
+    assert tools._optional_id(cursor) == cursor
+    assert caido_api._optional_id("1") == "1"
+
+
+def test_invalid_httpql_detection_is_limited_to_caido_syntax_errors() -> None:
+    assert tools._is_invalid_httpql(RuntimeError("Invalid HTTPQL query"))
+    assert not tools._is_invalid_httpql(RuntimeError("connection refused"))

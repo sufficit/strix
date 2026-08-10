@@ -41,6 +41,7 @@ SortOrder = Literal["asc", "desc"]
 ScopeAction = Literal["get", "list", "create", "update", "delete"]
 SitemapDepth = Literal["DIRECT", "ALL"]
 _SITEMAP_PAGE_SIZE = 30
+_NULL_LIKE = frozenset({"", "none", "null"})
 
 _DEFAULT_CAIDO_URL = "http://127.0.0.1:48080"
 _CLIENT_CACHE: dict[str, Client] = {}
@@ -55,6 +56,13 @@ _REQ_FIELD_MAP: dict[SortBy, tuple[str, str]] = {
     "response_time": ("resp", "roundtrip"),
     "response_size": ("resp", "length"),
 }
+
+
+def _optional_id(value: str | None) -> str | None:
+    """Treat model-emitted ``"null"`` values as omitted optional IDs."""
+    if value is None:
+        return None
+    return None if value.strip().lower() in _NULL_LIKE else value
 
 
 def caido_url() -> str:
@@ -139,6 +147,8 @@ async def list_requests_with_client(
     sort_order: SortOrder = "desc",
     scope_id: str | None = None,
 ) -> Any:
+    after = _optional_id(after)
+    scope_id = _optional_id(scope_id)
     builder = client.request.list().first(first)
     if httpql_filter:
         builder = builder.filter(httpql_filter)
@@ -643,6 +653,8 @@ async def list_sitemap_with_client(
     pagination, so we fetch all edges for the requested level and slice
     client-side.
     """
+    scope_id = _optional_id(scope_id)
+    parent_id = _optional_id(parent_id)
     if parent_id:
         raw = await client.graphql.query(
             _SITEMAP_DESCENDANTS_QUERY,
