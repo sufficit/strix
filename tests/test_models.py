@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import pytest
 from agents.model_settings import ModelSettings
+from openai.types.responses import ResponseFunctionToolCall
 
 from strix.config.models import (
     RECOMMENDED_MODEL_NAMES,
+    _normalize_tool_arguments,
     is_recommended_or_frontier_model,
     request_timeout_extra_args,
 )
@@ -32,6 +34,42 @@ def test_request_timeout_extra_args_survives_model_settings_json_dump() -> None:
 @pytest.mark.parametrize("value", [None, 0, -1])
 def test_request_timeout_extra_args_disabled(value: float | None) -> None:
     assert request_timeout_extra_args(value) is None
+
+
+def test_tool_arguments_normalize_stringified_optional_nulls_recursively() -> None:
+    call = ResponseFunctionToolCall(
+        arguments='{"category":"null","tags":"null","nested":["none", "keep"]}',
+        call_id="call-1",
+        name="list_notes",
+        type="function_call",
+        id="item-1",
+    )
+
+    normalized = _normalize_tool_arguments(call)
+
+    assert normalized.arguments == (
+        '{"category":null,"tags":null,"nested":[null,"keep"]}'
+    )
+
+
+def test_tool_arguments_leave_invalid_json_and_empty_strings_unchanged() -> None:
+    invalid = ResponseFunctionToolCall(
+        arguments="not-json",
+        call_id="call-2",
+        name="list_notes",
+        type="function_call",
+        id="item-2",
+    )
+    empty = ResponseFunctionToolCall(
+        arguments='{"search":""}',
+        call_id="call-3",
+        name="list_notes",
+        type="function_call",
+        id="item-3",
+    )
+
+    assert _normalize_tool_arguments(invalid) is invalid
+    assert _normalize_tool_arguments(empty) is empty
 
 
 def test_recommended_models_are_matched_case_insensitively() -> None:

@@ -45,6 +45,22 @@ ScopeAction = Literal["get", "list", "create", "update", "delete"]
 # is not concurrency-safe (parallel calls raise "Transport is already
 # connected"). Serialize every host-side proxy call through this lock.
 _CAIDO_CALL_LOCK = asyncio.Lock()
+_NULL_LIKE = frozenset({"", "none", "null"})
+
+
+def _optional_id(value: str | None) -> str | None:
+    """Normalize nullable tool arguments emitted as the string ``"null"``.
+
+    Some OpenAI-compatible models serialize omitted optional string arguments as
+    the literal text ``"null"``. Passing that through to Caido makes GraphQL
+    attempt to decode it as an integer ID or an opaque cursor, producing errors
+    such as ``Invalid ID format`` and ``Failed to parse cursor``.
+    """
+    if value is None:
+        return None
+    if value.strip().lower() in _NULL_LIKE:
+        return None
+    return value
 
 
 def _ctx_client(ctx: RunContextWrapper) -> Client | None:
@@ -95,6 +111,11 @@ def _err(name: str, exc: Exception) -> str:
         ensure_ascii=False,
         default=str,
     )
+
+
+def _is_invalid_httpql(exc: Exception) -> bool:
+    """Detect a Caido filter syntax error that can be safely retried unfiltered."""
+    return "invalid httpql" in str(exc).lower()
 
 
 @function_tool(timeout=120)
@@ -159,19 +180,41 @@ async def list_requests(
     if client is None:
         return _no_client()
 
+    # Keep malformed model serialization at the tool boundary. Caido expects
+    # an opaque cursor and a numeric/opaque scope ID, never the text "null".
+    after = _optional_id(after)
+    scope_id = _optional_id(scope_id)
+
     try:
-        connection = await _call(
-            client,
-            lambda client: caido_api.list_requests_with_client(
+        try:
+            connection = await _call(
                 client,
-                httpql_filter=httpql_filter,
-                first=first,
-                after=after,
-                sort_by=sort_by,
-                sort_order=sort_order,
-                scope_id=scope_id,
-            ),
-        )
+                lambda client: caido_api.list_requests_with_client(
+                    client,
+                    httpql_filter=httpql_filter,
+                    first=first,
+                    after=after,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    scope_id=scope_id,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not httpql_filter or not _is_invalid_httpql(exc):
+                raise
+            logger.warning("Caido rejected HTTPQL filter; retrying request listing without it")
+            connection = await _call(
+                client,
+                lambda client: caido_api.list_requests_with_client(
+                    client,
+                    httpql_filter=None,
+                    first=first,
+                    after=after,
+                    sort_by=sort_by,
+                    sort_order=sort_order,
+                    scope_id=scope_id,
+                ),
+            )
 
         entries = []
         for edge in connection.edges:
@@ -464,6 +507,8 @@ async def list_sitemap(
     client = _ctx_client(ctx)
     if client is None:
         return _no_client()
+    scope_id = _optional_id(scope_id)
+    parent_id = _optional_id(parent_id)
     try:
         payload = await _call(
             client,
